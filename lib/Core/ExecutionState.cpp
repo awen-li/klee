@@ -93,6 +93,16 @@ ExecutionState::~ExecutionState() {
 }
 
 ExecutionState::ExecutionState(const ExecutionState& state):
+    cfgPath(state.cfgPath),
+    cfgAnchor(state.cfgAnchor),
+    cfgRouteFinished(state.cfgRouteFinished),
+    cfgReplaySafe(state.cfgReplaySafe),
+    cfgCandidates(state.cfgCandidates),
+    cfgBlockingQuery(state.cfgBlockingQuery),
+    cfgActivation(state.cfgActivation),
+    cfgEntryDepth(state.cfgEntryDepth),
+    cfgPosition(state.cfgPosition),
+    cfgOutcome(state.cfgOutcome),
     pc(state.pc),
     prevPC(state.prevPC),
     stack(state.stack),

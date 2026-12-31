@@ -659,6 +659,8 @@ void StatsTracker::writeIStats() {
   istatsMask.set(sm.getStatisticID("Forks"));
   istatsMask.set(sm.getStatisticID("CoveredInstructions"));
   istatsMask.set(sm.getStatisticID("UncoveredInstructions"));
+  istatsMask.set(sm.getStatisticID("TrueBranches"));
+  istatsMask.set(sm.getStatisticID("FalseBranches"));
   istatsMask.set(sm.getStatisticID("States"));
   istatsMask.set(sm.getStatisticID("MinDistToUncovered"));
 

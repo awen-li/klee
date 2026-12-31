@@ -9,6 +9,7 @@
 
 set(LIB_PREFIX "RuntimeFortify")
 set(SRC_FILES
+        reallocarray.c
         fortify.c
         ../Freestanding/fortify-fs.c
         ../klee-libc/fortify-klibc.c

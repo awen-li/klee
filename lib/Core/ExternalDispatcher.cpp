@@ -35,6 +35,16 @@ DISABLE_WARNING_POP
 #include <csetjmp>
 #include <csignal>
 
+// Compiler runtime CPU globals have hidden ELF visibility and cannot be found
+// by dlsym. Expose their actual initialized host values to the existing concrete
+// external-symbol mechanism. Do not invent or zero CPU feature values.
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+extern "C" {
+extern unsigned int __cpu_model[4];
+extern unsigned int __cpu_features2[];
+}
+#endif
+
 using namespace llvm;
 using namespace klee;
 
@@ -146,6 +156,11 @@ ExternalDispatcherImpl::ExternalDispatcherImpl(LLVMContext &ctx)
     // Make sure we can resolve symbols in the program as well. The zero arg
     // to the function tells DynamicLibrary to load the program, not a library.
     sys::DynamicLibrary::LoadLibraryPermanently(0);
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+    __builtin_cpu_init();
+    sys::DynamicLibrary::AddSymbol("__cpu_model", &__cpu_model);
+    sys::DynamicLibrary::AddSymbol("__cpu_features2", &__cpu_features2);
+#endif
   }
 
 #ifdef WINDOWS

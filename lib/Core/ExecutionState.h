@@ -158,6 +158,23 @@ private:
 public:
   using stack_ty = std::vector<StackFrame>;
 
+  // Experimental CFG candidate identity; cloned memory-resolution states retain
+  // the same candidate. Baseline execution leaves cfgPath at -1.
+  int cfgPath = -1;
+  bool cfgAnchor = false;
+  bool cfgRouteFinished = false;
+  // Prefix snapshots cover one complete native state only until a hidden
+  // runtime/memory fork or symbolic concretization introduces alternatives.
+  bool cfgReplaySafe = true;
+  // Candidates sharing this exact executed prefix and symbolic memory state.
+  // Native memory-resolution forks copy the group, never merge their proofs.
+  std::vector<unsigned> cfgCandidates;
+  int64_t cfgBlockingQuery = -1;
+  unsigned cfgActivation = 0;
+  unsigned cfgEntryDepth = 0;
+  unsigned cfgPosition = 0;
+  std::string cfgOutcome;
+
   // Execution - Control Flow specific
 
   /// @brief Pointer to instruction to be executed after the current

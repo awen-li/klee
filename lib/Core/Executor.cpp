@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Executor.h"
+#include "CFGPathPlanner.h"
 
 #include "AddressSpace.h"
 #include "Context.h"
@@ -69,6 +70,7 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
@@ -89,12 +91,27 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <vector>
 
 using namespace llvm;
 using namespace klee;
+
+namespace {
+cl::opt<bool> CFGPaths("cfg-paths", cl::init(false),
+    cl::desc("Experimental complete CFG route batches (incomplete exploration)"), cl::cat(SearchCat));
+cl::opt<unsigned> CFGMaxNodes("cfg-max-nodes", cl::init(100000),
+    cl::desc("Maximum IR visits during structural planning; exploration uses normal KLEE resource limits"), cl::cat(SearchCat));
+cl::opt<std::string> CFGSelection("cfg-selection", cl::init("coverage"),
+    cl::desc("CFG candidate selection: coverage (iterative) or breadth-first (legacy)"), cl::cat(SearchCat));
+cl::opt<std::string> CFGEntryFunction("cfg-entry-function", cl::init(""),
+    cl::desc("Plan from this prepared function, retaining the symbolically reached entry state"), cl::cat(SearchCat));
+cl::opt<std::string> SymbolicInputTemplates("symbolic-input-templates", cl::init(""),
+    cl::desc("Optional JSON byte templates applied to named symbolic input objects"), cl::cat(SearchCat));
+
+}
 
 namespace klee {
 cl::OptionCategory DebugCat("Debugging options",
@@ -508,6 +525,8 @@ Executor::Executor(LLVMContext &ctx, const InterpreterOptions &opts,
   this->solver = std::make_unique<TimingSolver>(std::move(solver), EqualitySubstitution);
   memory = std::make_unique<MemoryManager>(&arrayCache);
 
+  loadInputTemplates();
+
   initializeSearchOptions();
 
   if (OnlyOutputStatesCoveringNew && !StatsTracker::useIStats())
@@ -602,6 +621,7 @@ Executor::setModule(std::vector<std::unique_ptr<llvm::Module>> &modules,
 }
 
 Executor::~Executor() {
+  cfgCheckpoints.clear();
   delete externalDispatcher;
   delete specialFunctionHandler;
   delete statsTracker;
@@ -985,6 +1005,7 @@ void Executor::branch(ExecutionState &state,
   TimerStatIncrementer timer(stats::forkTime);
   unsigned N = conditions.size();
   assert(N);
+  if (state.cfgPath >= 0 && N > 1) state.cfgReplaySafe = false;
 
   if (!branchingPermitted(state)) {
     unsigned next = theRNG.getInt32() % N;
@@ -1101,6 +1122,7 @@ ref<Expr> Executor::maxStaticPctChecks(ExecutionState &current,
 
   if (reached_max_fork_limit || reached_max_cp_fork_limit ||
       reached_max_solver_limit || reached_max_cp_solver_limit) {
+    if (current.cfgPath >= 0) current.cfgReplaySafe = false;
     ref<klee::ConstantExpr> value;
     bool success = solver->getValue(current.constraints, condition, value,
                                     current.queryMetaData);
@@ -1141,6 +1163,9 @@ Executor::StatePair Executor::fork(ExecutionState &current, ref<Expr> condition,
     terminateStateOnSolverError(current, "Query timed out (fork).");
     return StatePair(nullptr, nullptr);
   }
+
+  if (current.cfgPath >= 0 && res == Solver::Unknown)
+    current.cfgReplaySafe = false;
 
   if (!isSeeding) {
     if (replayPath && !isInternal) {
@@ -1406,6 +1431,8 @@ ref<klee::ConstantExpr> Executor::toConstant(ExecutionState &state, ref<Expr> e,
   if (ConstantExpr *CE = dyn_cast<ConstantExpr>(e))
     return CE;
 
+  if (state.cfgPath >= 0) state.cfgReplaySafe = false;
+
   /* If no seed evaluation results in a constant, call the solver */
   ref<ConstantExpr> cvalue = getValueFromSeeds(state, e);
   if (!cvalue) {
@@ -1450,6 +1477,7 @@ void Executor::executeGetValue(ExecutionState &state,
                                ref<Expr> e,
                                KInstruction *target) {
   e = ConstraintManager::simplifyExpr(state.constraints, e);
+  if (state.cfgPath >= 0 && !isa<ConstantExpr>(e)) state.cfgReplaySafe = false;
   std::map< ExecutionState*, std::vector<SeedInfo> >::iterator it = 
     seedMap.find(&state);
   if (it==seedMap.end() || isa<ConstantExpr>(e)) {
@@ -1535,6 +1563,8 @@ void Executor::printDebugInstructions(ExecutionState &state) {
 }
 
 void Executor::stepInstruction(ExecutionState &state) {
+  if (cfgPlanner && CFGSelection == "coverage")
+    cfgCoveredInstructions.insert(state.pc->info->id);
   printDebugInstructions(state);
   if (statsTracker)
     statsTracker->stepInstruction(state);
@@ -2152,6 +2182,12 @@ void Executor::executeCall(ExecutionState &state, KInstruction *ki, Function *f,
 
 void Executor::transferToBasicBlock(BasicBlock *dst, BasicBlock *src, 
                                     ExecutionState &state) {
+  if (cfgPlanner && CFGSelection == "coverage") {
+    const auto *terminator = src->getTerminator();
+    if ((isa<BranchInst>(terminator) && cast<BranchInst>(terminator)->isConditional()) ||
+        isa<SwitchInst>(terminator))
+      cfgCoveredEdges.emplace(terminator, dst);
+  }
   // Note that in general phi nodes can reuse phi values from the same
   // block but the incoming value is the eval() result *before* the
   // execution of any phi nodes. this is pathological and doesn't
@@ -2204,8 +2240,384 @@ Function *Executor::getTargetFunction(Value *calledVal) {
   }
 }
 
+bool Executor::prepareCFGRouteBatch(unsigned activation) {
+  auto &context = cfgContexts.at(activation);
+  auto *root = context.root;
+  const auto begin = cfgPlanner->selectBatch(activation, cfgCoveredEdges,
+    [this]() { return cfgResourceLimit(); });
+  const auto end = cfgPlanner->candidates.size();
+  context.next = begin; context.end = end; context.batch = cfgBatchCount;
+  auto report = cfgPlanner->report(begin);
+  for (auto &value : *report.getArray("paths")) {
+    auto &candidate = *value.getAsObject();
+    candidate["activation"] = activation;
+    candidate["origin_state"] = root->getID();
+    candidate["batch"] = cfgBatchCount;
+    *cfgCandidateStream << formatv("{0}\n", value);
+  }
+  cfgCandidateStream->flush();
+  recordCFGBatch(*root, begin, end);
+  return begin != end;
+}
+
+void Executor::checkpointCFGPrefix(ExecutionState &state) {
+  if (!cfgPlanner || CFGSelection != "coverage" || state.cfgPath < 0 ||
+      state.cfgRouteFinished || !state.cfgReplaySafe) return;
+  if (!state.openMergeStack.empty()) { state.cfgReplaySafe = false; return; }
+  auto *i = state.pc->inst;
+  if (!(isa<SwitchInst>(i) || (isa<BranchInst>(i) && cast<BranchInst>(i)->isConditional()))) return;
+  const auto &route = cfgPlanner->candidates.at(state.cfgPath);
+  CFGPrefix prefix;
+  for (unsigned n = 0; n < state.cfgPosition; ++n)
+    prefix.emplace_back(route.decisions[n].instruction, route.decisions[n].successor);
+  auto key = std::make_pair(state.cfgActivation, std::move(prefix));
+  if (cfgCheckpoints.count(key)) return;
+  const auto depth = state.depth;
+  auto *snapshot = state.branch();
+  state.depth = snapshot->depth = depth;
+  cfgCheckpoints.emplace(std::move(key), CFGCheckpoint{
+    std::unique_ptr<ExecutionState>(snapshot), static_cast<unsigned>(state.cfgPath), state.cfgPosition});
+}
+
+ExecutionState *Executor::selectCompleteCFGRoute() {
+  if (cfgSelectedState) return cfgSelectedState;
+  // Finish every native memory/runtime fork of the current route before
+  // starting another route. No coverage re-ranking occurs inside a route.
+  if (cfgActiveRoute >= 0) {
+    for (auto *state : states)
+      if (!state->cfgAnchor && state->cfgPath == cfgActiveRoute &&
+          state->cfgActivation == cfgActiveActivation) {
+        cfgSelectedState = state; return state;
+      }
+    cfgActiveRoute = -1;
+  }
+  for (auto &item : cfgContexts) {
+    auto &context = item.second;
+    auto *root = context.root;
+    if (!root) continue;
+    while (!haltExecution) {
+      while (context.next == context.end && !haltExecution) {
+        if (cfgPlanner->routesExhausted(item.first)) {
+          terminateState(*root, StateTerminationType::Replay);
+          break;
+        }
+        prepareCFGRouteBatch(item.first);
+      }
+      if (!context.root || haltExecution) break;
+      const auto rejected = cfgPlanner->rejectedPrefix(item.first, context.next);
+      const auto &next = cfgPlanner->candidates[context.next];
+      bool covered = context.completedRoute;
+      json::Array coverageProofs;
+      for (const auto &edge : next.edges) {
+        auto it = cfgCoverageProofs.find(edge);
+        if (it == cfgCoverageProofs.end()) { covered = false; break; }
+        coverageProofs.push_back(it->second);
+      }
+      if (rejected < 0 && !covered) break;
+      json::Object exclusion{
+        {"sequence", cfgEventSequence++}, {"activation", item.first},
+        {"candidate", context.next++}, {"reason", rejected >= 0 ? "infeasible_prefix" : "coverage_already_observed"}};
+      if (rejected >= 0) exclusion["proof"] = rejected;
+      else exclusion["coverage_queries"] = std::move(coverageProofs);
+      *cfgExclusions << formatv("{0}\n", json::Value(std::move(exclusion)));
+      cfgExclusions->flush();
+    }
+    if (!context.root || haltExecution) continue;
+    const auto id = context.next++;
+    const auto &candidate = cfgPlanner->candidates[id];
+    ExecutionState *resume = root;
+    CFGCheckpoint *checkpoint = nullptr;
+    CFGPrefix prefix;
+    for (unsigned position = 0; position <= candidate.decisions.size(); ++position) {
+      auto it = cfgCheckpoints.find({item.first, prefix});
+      if (it != cfgCheckpoints.end()) { checkpoint = &it->second; resume = checkpoint->state.get(); }
+      if (position < candidate.decisions.size())
+        prefix.emplace_back(candidate.decisions[position].instruction, candidate.decisions[position].successor);
+    }
+    const auto depth = resume->depth;
+    auto *state = resume->branch();
+    state->depth = resume->depth = depth;
+    state->cfgAnchor = false;
+    state->cfgPath = id;
+    state->cfgCandidates = {id};
+    state->cfgPosition = checkpoint ? checkpoint->position : 0;
+    state->cfgRouteFinished = false;
+    state->cfgOutcome.clear();
+    state->cfgBlockingQuery = -1;
+    addedStates.push_back(state);
+    executionTree->attach(root->executionTreeNode, state, root, BranchType::Conditional);
+    cfgActiveRoute = id; cfgActiveActivation = item.first;
+    cfgSelectedState = state;
+    unsigned edges = 0, instructions = 0;
+    for (const auto &edge : candidate.edges) edges += !cfgCoveredEdges.count(edge);
+    for (auto instruction : candidate.instructions) instructions += !cfgCoveredInstructions.count(instruction);
+    *cfgSelections << formatv("{0}\n", json::Value(json::Object{
+      {"sequence", cfgEventSequence++}, {"iteration", cfgIteration++}, {"activation", item.first}, {"batch", context.batch},
+      {"candidate", id}, {"state", state->getID()}, {"decisions_checked", state->cfgPosition},
+      {"checkpoint_candidate", checkpoint ? json::Value(checkpoint->candidate) : json::Value(nullptr)},
+      {"shared_candidates", 1}, {"prior_infeasible_prefix_matches", candidate.priorFailure ? 1 : 0},
+      {"predicted_new_cfg_edges", edges}, {"predicted_new_instructions", instructions},
+      {"observed_cfg_edges", cfgCoveredEdges.size()}, {"observed_instructions", cfgCoveredInstructions.size()}}));
+    cfgSelections->flush();
+    return state;
+  }
+  return nullptr;
+}
+
+ExecutionState *Executor::selectCFGState() {
+  if (!cfgPlanner || CFGSelection != "coverage") return nullptr;
+  return selectCompleteCFGRoute();
+}
+
+const char *Executor::cfgResourceLimit() {
+  timers.invoke();
+  if (haltExecution) return "time_limit";
+  if (!MaxMemory) return nullptr;
+  const auto now = time::getWallTime();
+  if (now < cfgNextMemoryCheck) return nullptr;
+  // mallinfo walks allocator free lists; doing that for each planning visit
+  // or candidate comparison can dominate search. Reuse the configured native
+  // timer cadence, with an immediate initial check and no extra tuning option.
+  cfgNextMemoryCheck = now + time::Span(TimerInterval);
+  if (((util::GetTotalMallocUsage() + memory->getUsedDeterministicSize()) >> 20U) > MaxMemory) {
+    klee_warning("CFG planning reached the KLEE memory limit");
+    haltExecution = true;
+    return "memory_limit";
+  }
+  return nullptr;
+}
+
+void Executor::recordCFGBatch(ExecutionState &state, unsigned begin, unsigned end) {
+  json::Object limitations;
+  for (const auto &item : cfgPlanner->limitsReached) limitations[item.first] = item.second;
+  *cfgBatches << formatv("{0}\n", json::Value(json::Object{
+    {"sequence", cfgEventSequence++}, {"id", cfgBatchCount++}, {"activation", state.cfgActivation}, {"state", state.getID()},
+    {"prefix_depth", state.cfgPosition}, {"start_instruction_id", state.pc->info->id},
+    {"first_candidate", begin}, {"candidate_count", end-begin},
+    {"expanded_nodes_total", cfgPlanner->expanded},
+    {"planning_limitations_total", std::move(limitations)},
+    {"search_exhausted", cfgPlanner->routesExhausted(state.cfgActivation)},
+    {"status", haltExecution ? "resource_limit" : begin == end ? (cfgPlanner->routesExhausted(state.cfgActivation) ? "exhausted" : "planning_pending") : "ready"}}));
+  cfgBatches->flush();
+}
+
+bool Executor::activateCFGPaths(ExecutionState &state) {
+  if (!cfgPlanner || state.cfgAnchor || state.cfgPath >= 0 || state.pc->inst != cfgEntry)
+    return false;
+  json::Object event{{"state", state.getID()},
+    {"entry_function", cfgEntry->getFunction()->getName()},
+    {"stack_depth", state.stack.size()},
+    {"constraint_count", state.constraints.size()},
+    {"status", "selected"}};
+  event["activation"] = cfgActivationCount;
+  *cfgActivations << formatv("{0}\n", json::Value(std::move(event)));
+  cfgActivations->flush();
+  state.cfgPath = 0;
+  state.cfgActivation = cfgActivationCount++;
+  state.cfgEntryDepth = state.stack.size();
+  state.cfgCandidates = {0};
+  if (CFGSelection == "coverage") {
+    state.cfgAnchor = true;
+    state.cfgPath = -1;
+    state.cfgCandidates.clear();
+    cfgContexts[state.cfgActivation].root = &state;
+    return true;
+  }
+  const auto depth = state.depth;
+  for (unsigned n = 1; n < cfgInitialCandidates; ++n) {
+    auto *copy = state.branch();
+    copy->cfgPath = n;
+    copy->cfgCandidates = {n};
+    // Candidate roots preserve the actual call stack, memory and constraints.
+    // This cloning does not increase the program's branch depth.
+    copy->depth = state.depth = depth;
+    addedStates.push_back(copy);
+    executionTree->attach(state.executionTreeNode, copy, &state,
+                          BranchType::Conditional);
+  }
+  return true;
+}
+
+void Executor::recordCFGResult(ExecutionState &state, unsigned candidate,
+                               StringRef outcome, bool terminal, StateTerminationType reason) {
+  json::Object event{{"sequence", cfgEventSequence++}, {"candidate", candidate}, {"state", state.getID()},
+    {"activation", state.cfgActivation}, {"decisions_checked", state.cfgPosition},
+    {"outcome", outcome}, {"state_terminated", terminal}};
+  if (CFGSelection == "coverage") {
+    event["route_completed"] = state.cfgRouteFinished;
+    if (state.cfgRouteFinished) event["endpoint_instruction_id"] = state.pc->info->id;
+  }
+  if (terminal) event["native_termination"] = static_cast<unsigned>(reason);
+  if (state.cfgBlockingQuery >= 0) event["blocking_query"] = state.cfgBlockingQuery;
+  *cfgResults << formatv("{0}\n", json::Value(std::move(event)));
+  cfgResults->flush();
+}
+
+bool Executor::finishCFGPath(ExecutionState &state) {
+  if (state.cfgPath < 0 || state.cfgRouteFinished) return false;
+  if (CFGSelection == "coverage") {
+    const auto &candidate = cfgPlanner->candidates.at(state.cfgPath);
+    if (state.cfgPosition != candidate.decisions.size() ||
+        state.pc->inst != candidate.terminal || state.stack.size() != state.cfgEntryDepth)
+      return false;
+    // This is a complete selected-function route. Let the real return execute,
+    // then continue the caller normally; only native exit counts as program completion.
+    state.cfgRouteFinished = true;
+    cfgContexts.at(state.cfgActivation).completedRoute = true;
+    state.cfgOutcome = "feasible";
+    recordCFGResult(state, state.cfgPath, "feasible", false);
+    state.cfgCandidates.clear();
+    return true;
+  }
+  std::vector<unsigned> finished, pending;
+  for (auto id : state.cfgCandidates) {
+    const auto &candidate = cfgPlanner->candidates.at(id);
+    if (state.cfgPosition == candidate.decisions.size() &&
+        (!candidate.terminal || state.pc->inst == candidate.terminal))
+      finished.push_back(id);
+    else pending.push_back(id);
+  }
+  if (finished.empty()) return false;
+  for (auto id : finished) recordCFGResult(state, id, "feasible", pending.empty());
+  state.cfgCandidates = std::move(pending);
+  if (state.cfgCandidates.empty()) {
+    state.cfgOutcome = "feasible";
+    terminateStateEarlyAlgorithm(state, "Validated selected CFG prefixes; exploration incomplete",
+                                StateTerminationType::Replay);
+  } else if (std::find(finished.begin(), finished.end(), state.cfgPath) != finished.end()) {
+    state.cfgPath = state.cfgCandidates.front();
+    if (cfgSelectedState == &state) cfgSelectedState = nullptr;
+  }
+  return true;
+}
+
+bool Executor::followCFGPath(ExecutionState &state, KInstruction *ki) {
+  // Split only at actual divergence. Each group shares the executed prefix,
+  // constraints, symbolic arrays and memory. A rejected outgoing edge removes
+  // its continuations here; it is never labelled globally infeasible.
+  std::map<unsigned, std::vector<unsigned>> groups;
+  std::vector<unsigned> mismatched;
+  for (auto id : state.cfgCandidates) {
+    const auto &candidate = cfgPlanner->candidates.at(id);
+    if (state.cfgPosition >= candidate.decisions.size() ||
+        candidate.decisions[state.cfgPosition].instruction != ki->inst)
+      mismatched.push_back(id);
+    else groups[candidate.decisions[state.cfgPosition].successor].push_back(id);
+  }
+  if (groups.empty()) {
+    state.cfgOutcome = "path_mismatch";
+    terminateStateEarlyAlgorithm(state, "CFG path differs from modeled execution",
+                                StateTerminationType::Replay);
+    return false;
+  }
+  for (auto id : mismatched) recordCFGResult(state, id, "path_mismatch", false);
+  const auto &preferred = cfgPlanner->candidates.at(state.cfgPath);
+  unsigned chosen = groups.begin()->first;
+  if (state.cfgPosition < preferred.decisions.size() &&
+      preferred.decisions[state.cfgPosition].instruction == ki->inst)
+    chosen = preferred.decisions[state.cfgPosition].successor;
+  const auto depth = state.depth;
+  for (const auto &group : groups) {
+    if (group.first == chosen) continue;
+    auto *copy = state.branch();
+    copy->cfgCandidates = group.second;
+    copy->cfgPath = group.second.front();
+    // stepInstruction already advanced pc in the parent. The sibling still
+    // needs to check its own guard at this branch with its own actual state.
+    copy->pc = state.prevPC;
+    copy->depth = state.depth = depth;
+    addedStates.push_back(copy);
+    executionTree->attach(state.executionTreeNode, copy, &state, BranchType::Conditional);
+  }
+  state.cfgCandidates = std::move(groups.at(chosen));
+  if (std::find(state.cfgCandidates.begin(), state.cfgCandidates.end(), state.cfgPath)
+      == state.cfgCandidates.end()) state.cfgPath = state.cfgCandidates.front();
+  const auto &candidate = cfgPlanner->candidates.at(state.cfgPath);
+  const auto &decision = candidate.decisions[state.cfgPosition];
+  auto *target = ki->inst->getSuccessor(decision.successor);
+  ref<Expr> guard;
+  if (isa<BranchInst>(ki->inst)) {
+    guard = eval(ki, 0, state).value;
+    if (decision.successor == 1) guard = Expr::createIsZero(guard);
+  } else {
+    auto *instruction = cast<SwitchInst>(ki->inst);
+    auto value = eval(ki, 0, state).value;
+    auto unmatched = ConstantExpr::alloc(1, Expr::Bool);
+    ref<Expr> defaultGuard = unmatched;
+    guard = ConstantExpr::alloc(0, Expr::Bool);
+    for (auto item : instruction->cases()) {
+      ref<Expr> match = EqExpr::create(value, evalConstant(item.getCaseValue()));
+      defaultGuard = AndExpr::create(defaultGuard, Expr::createIsZero(match));
+      if (item.getCaseSuccessor() == target) guard = OrExpr::create(guard, match);
+    }
+    if (instruction->getDefaultDest() == target) guard = OrExpr::create(guard, defaultGuard);
+  }
+  guard = optimizer.optimizeExpr(guard, false);
+  bool feasible = false, success = true;
+  CFGQueryKey key{state.cfgActivation,
+    std::vector<ref<Expr>>(state.constraints.begin(), state.constraints.end()), guard};
+  auto known = cfgRejectedQueries.find(key);
+  // Reuse only identical native expressions/arrays and constraint populations
+  // in this activation. An edge ID or printed formula is never a proof key.
+  if (CFGSelection != "coverage" || known == cfgRejectedQueries.end()) {
+    solver->setTimeout(coreSolverTimeout);
+    success = solver->mayBeTrue(state.constraints, guard, feasible, state.queryMetaData);
+    solver->setTimeout(time::Span());
+  }
+  const auto query = cfgQueryCount++;
+  json::Array affected;
+  for (auto id : state.cfgCandidates) affected.push_back(id);
+  json::Object check{{"sequence", cfgEventSequence++}, {"id", query}, {"state", state.getID()},
+    {"activation", state.cfgActivation}, {"decisions_checked", state.cfgPosition},
+    {"instruction_id", ki->info->id}, {"successor", decision.successor},
+    {"constraint_count", state.constraints.size()},
+    {"candidates", std::move(affected)},
+    {"outcome", !success ? "solver_unknown" : feasible ? "feasible" : "infeasible"}};
+  if (CFGSelection == "coverage") check["prefix_certificate"] = success && !feasible && state.cfgReplaySafe;
+  if (CFGSelection == "coverage" && known != cfgRejectedQueries.end())
+    check["reused_proof"] = known->second;
+  if (CFGSelection == "coverage" && success && !feasible && known == cfgRejectedQueries.end())
+    cfgRejectedQueries.emplace(std::move(key), query);
+  if (!success || !feasible) {
+    std::string text;
+    raw_string_ostream stream(text);
+    ExprPPrinter::printQuery(stream, state.constraints, guard);
+    check["query"] = stream.str();
+    // This query asks whether guard can be true under the printed constraints.
+    check["query_interpretation"] = "satisfiability_of_constraints_and_guard";
+  }
+  *cfgEdgeChecks << formatv("{0}\n", json::Value(std::move(check)));
+  cfgEdgeChecks->flush();
+  if (!success || !feasible) {
+    state.cfgOutcome = success ? "infeasible" : "solver_unknown";
+    state.cfgBlockingQuery = query;
+    if (success && CFGSelection == "coverage" && state.cfgReplaySafe)
+      cfgPlanner->noteInfeasible(state.cfgActivation, state.cfgPath, state.cfgPosition, query);
+    if (!success) terminateStateOnSolverError(state, "CFG prefix feasibility query failed");
+    else terminateStateEarlyAlgorithm(state, "Infeasible CFG prefix",
+                                     StateTerminationType::Replay);
+    return false;
+  }
+  // Credit a branch outcome only after its full prefix is satisfiable. This
+  // preserves KLEE's ordinary coverage semantics despite structural planning.
+  addConstraint(state, guard);
+  if (CFGSelection == "coverage") cfgCoverageProofs.emplace(std::make_pair(ki->inst, target), query);
+  if (isa<BranchInst>(ki->inst) && statsTracker && state.stack.back().kf->trackCoverage)
+    statsTracker->markBranchVisited(decision.successor == 0 ? &state : nullptr,
+                                   decision.successor == 1 ? &state : nullptr);
+  ++state.cfgPosition;
+  transferToBasicBlock(target, ki->inst->getParent(), state);
+  return true;
+}
+
 void Executor::executeInstruction(ExecutionState &state, KInstruction *ki) {
   Instruction *i = ki->inst;
+  if (state.cfgPath >= 0 && !state.cfgRouteFinished &&
+      ((isa<BranchInst>(i) && cast<BranchInst>(i)->isConditional()) ||
+       isa<SwitchInst>(i))) {
+    followCFGPath(state, ki);
+    return;
+  }
   switch (i->getOpcode()) {
     // Control flow
   case Instruction::Ret: {
@@ -3684,6 +4096,73 @@ void Executor::run(ExecutionState &initialState) {
 
   states.insert(&initialState);
 
+  if (CFGPaths) {
+    if (usingSeeds || replayPath || replayKTest)
+      klee_error("CFG paths cannot be combined with concrete seeds or replay");
+    if (!CFGMaxNodes) klee_error("CFG planning work limit must be positive");
+    if (CFGSelection != "coverage" && CFGSelection != "breadth-first")
+      klee_error("CFG selection must be coverage or breadth-first");
+    Function *entry = initialState.stack.back().kf->function;
+    if (!CFGEntryFunction.empty()) {
+      entry = kmodule->module->getFunction(CFGEntryFunction);
+      if (!entry || entry->isDeclaration())
+        klee_error("CFG entry function must name a defined prepared function: %s",
+                   CFGEntryFunction.c_str());
+    }
+    cfgEntry = &entry->getEntryBlock().front();
+    cfgActivationCount = 0;
+    cfgIteration = 0;
+    cfgSelectedState = nullptr;
+    cfgContexts.clear(); cfgRejectedQueries.clear(); cfgCheckpoints.clear(); cfgCoverageProofs.clear(); cfgActiveRoute = -1;
+    cfgCoveredInstructions.clear(); cfgCoveredEdges.clear();
+    cfgQueryCount = 0;
+    cfgBatchCount = 0; cfgEventSequence = 0;
+    cfgNextMemoryCheck = time::Point{};
+    cfgPlanner = std::make_unique<CFGPathPlanner>(*kmodule, *entry,
+      CFGPathLimits{CFGMaxNodes, CFGSelection == "coverage"}, [this]() { return cfgResourceLimit(); });
+    cfgInitialCandidates = cfgPlanner->candidates.size();
+    auto output = interpreterHandler->openOutputFile("cfg-path-plan.json");
+    auto plan = cfgPlanner->report();
+    plan["schema"] = CFGSelection == "coverage" ? "klee-cfg-paths:v8" : "klee-cfg-paths:v5";
+    if (CFGSelection == "coverage") {
+      plan["batch_candidates"] = CFGPathPlanner::BatchCandidates;
+      plan["planning_nodes_scope"] = "per_batch";
+      plan["iteration_policy"] = "select_complete_routes_execute_batch_then_update";
+      plan["route_boundary"] = "selected_function_entry_to_return";
+      plan["post_route_execution"] = "native_execution_to_program_exit";
+      plan["failure_selection"] = "exclude_checkpoint_certified_infeasible_prefixes";
+      plan["prefix_execution"] = "reuse_exact_native_checkpoints_without_untracked_forks";
+      plan["loop_policy"] = "repair_refuted_exits_and_skip_observed_branch_combinations";
+      plan["construction"] = "estimated_route_cost_discounting_uncovered_branches:v1";
+      plan["feedback_index"] = "activation_local_prefix_trie";
+      plan["frontier_updates"] = "lazy_monotone_priority_refresh";
+    }
+    plan["scheduling"] = CFGSelection == "coverage" ? "sequential_complete_routes" : "native_search";
+    plan["coverage_objective"] = CFGSelection == "coverage" ? "repair_reached_prefixes_then_greedy_branch_coverage" : "greedy_batch_union_of_uncovered_branch_edges";
+    plan["failure_feedback"] = CFGSelection == "coverage" ? "identical_constraints_and_guard_in_same_activation" : "prune_continuations_of_infeasible_edge_in_same_symbolic_state";
+    plan["candidate_execution"] = CFGSelection == "coverage" ? "one_complete_route_at_a_time" : "independent_candidates";
+    plan["tie_break"] = "fewer_route_decisions_then_discovery_order";
+    plan["entry_function"] = entry->getName();
+    plan["entry_state"] = "symbolically_reached";
+    plan["stopping_policy"] = "native_resources_or_candidate_exhaustion";
+    *output << formatv("{0:2}\n", json::Value(std::move(plan)));
+    output->flush();
+    if (CFGSelection != "coverage" && cfgPlanner->candidates.empty())
+      klee_error("No CFG candidate paths: inspect cfg-path-plan.json limitations");
+    cfgResults = interpreterHandler->openOutputFile("cfg-path-results.jsonl");
+    cfgEdgeChecks = interpreterHandler->openOutputFile("cfg-path-edge-checks.jsonl");
+    cfgActivations = interpreterHandler->openOutputFile("cfg-path-activations.jsonl");
+    if (CFGSelection == "coverage") {
+      cfgSelections = interpreterHandler->openOutputFile("cfg-path-selections.jsonl");
+      cfgCandidateStream = interpreterHandler->openOutputFile("cfg-path-candidates.jsonl");
+      cfgBatches = interpreterHandler->openOutputFile("cfg-path-batches.jsonl");
+      cfgStateEnds = interpreterHandler->openOutputFile("cfg-path-states.jsonl");
+      cfgExclusions = interpreterHandler->openOutputFile("cfg-path-exclusions.jsonl");
+    }
+    klee_message("CFG paths: %zu structural candidates; exploration is incomplete",
+                 cfgPlanner->candidates.size());
+  }
+
   if (usingSeeds) {
     std::vector<SeedInfo> &v = seedMap[&initialState];
     
@@ -3755,8 +4234,22 @@ void Executor::run(ExecutionState &initialState) {
 
   // main interpreter loop
   while (!states.empty() && !haltExecution) {
-    ExecutionState &state = searcher->selectState();
+    auto *selected = selectCFGState();
+    if (!removedStates.empty() || !addedStates.empty()) updateStates(nullptr);
+    if (states.empty() || haltExecution) break;
+    ExecutionState &state = selected ? *selected : searcher->selectState();
+    if (activateCFGPaths(state)) {
+      updateStates(&state);
+      timers.invoke();
+      continue;
+    }
+    if (finishCFGPath(state)) {
+      updateStates(&state);
+      timers.invoke();
+      continue;
+    }
     KInstruction *ki = state.pc;
+    checkpointCFGPrefix(state);
     stepInstruction(state);
 
     executeInstruction(state, ki);
@@ -3777,6 +4270,7 @@ void Executor::run(ExecutionState &initialState) {
   searcher = nullptr;
 
   doDumpStates();
+  cfgCheckpoints.clear();
 }
 
 std::string Executor::getAddressInfo(ExecutionState &state, 
@@ -3833,6 +4327,27 @@ std::string Executor::getAddressInfo(ExecutionState &state,
 
 void Executor::terminateState(ExecutionState &state,
                               StateTerminationType reason) {
+  if (cfgSelectedState == &state) cfgSelectedState = nullptr;
+  if (state.cfgAnchor) {
+    // A saved entry is a controller checkpoint, not another executed path.
+    cfgContexts[state.cfgActivation].root = nullptr;
+    removedStates.push_back(&state);
+    return;
+  }
+  if (state.cfgPath >= 0 && cfgStateEnds) {
+    *cfgStateEnds << formatv("{0}\n", json::Value(json::Object{
+      {"sequence", cfgEventSequence++}, {"candidate", state.cfgPath},
+      {"state", state.getID()}, {"activation", state.cfgActivation},
+      {"decisions_checked", state.cfgPosition},
+      {"outcome", state.cfgOutcome.empty() ? "terminated_before_target" : state.cfgOutcome},
+      {"route_completed", state.cfgRouteFinished},
+      {"native_termination", static_cast<unsigned>(reason)}}));
+    cfgStateEnds->flush();
+  }
+  if (state.cfgPath >= 0 && cfgResults) {
+    for (auto id : state.cfgCandidates)
+      recordCFGResult(state, id, state.cfgOutcome.empty() ? "terminated_before_target" : state.cfgOutcome, true, reason);
+  }
   if (replayKTest && replayPosition!=replayKTest->numObjects) {
     klee_warning_once(replayKTest,
                       "replay did not consume all objects in test input.");
@@ -3888,6 +4403,7 @@ void Executor::terminateStateOnExit(ExecutionState &state) {
 
 void Executor::terminateStateEarly(ExecutionState &state, const Twine &message,
                                    StateTerminationType reason) {
+  if (state.cfgAnchor) { terminateState(state, reason); return; }
   if (reason <= StateTerminationType::EARLY) {
     assert(reason > StateTerminationType::EXIT);
     ++stats::terminationEarly;
@@ -4671,9 +5187,63 @@ void Executor::executeMemoryOperation(ExecutionState &state,
   }
 }
 
+void Executor::loadInputTemplates() {
+  if (SymbolicInputTemplates.empty()) return;
+  std::ifstream file(SymbolicInputTemplates);
+  if (!file) klee_error("Cannot open symbolic input templates");
+  std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  auto parsed = json::parse(text);
+  if (!parsed) klee_error("Invalid symbolic input template JSON: %s", toString(parsed.takeError()).c_str());
+  auto *root = parsed->getAsObject();
+  if (!root || root->size() != 2 || root->getString("schema") != "klee-input-templates:v1" ||
+      !root->getArray("objects") || root->getArray("objects")->empty())
+    klee_error("Invalid symbolic input template schema");
+  for (const auto &value : *root->getArray("objects")) {
+    const auto *object = value.getAsObject();
+    if (!object || object->size() != 5) klee_error("Invalid input template object");
+    auto name = object->getString("name"), hex = object->getString("bytes_hex");
+    auto minimum = object->getInteger("minimum"), maximum = object->getInteger("maximum");
+    const auto *ranges = object->getArray("symbolic_ranges");
+    if (!name || name->empty() || name->contains('\0') || !hex || hex->empty() || hex->size()%2 ||
+        !minimum || !maximum || *minimum < 0 || *minimum > *maximum || *maximum > 255 ||
+        !ranges || ranges->empty() || inputTemplates.count(name->str()))
+      klee_error("Invalid input template fields");
+    InputTemplate item;
+    item.minimum = *minimum; item.maximum = *maximum; item.definition = *object;
+    for (size_t n=0; n<hex->size(); n+=2) {
+      unsigned byte;
+      if (hex->substr(n, 2).getAsInteger(16, byte)) klee_error("Invalid input template byte");
+      item.bytes.push_back(byte);
+    }
+    item.symbolic.resize(item.bytes.size(), false);
+    uint64_t previous = 0;
+    for (const auto &range : *ranges) {
+      const auto *pair = range.getAsArray();
+      if (!pair || pair->size()!=2) klee_error("Invalid input template range");
+      auto start = (*pair)[0].getAsInteger(), end = (*pair)[1].getAsInteger();
+      if (!start || !end || *start < 0 || uint64_t(*start) < previous ||
+          *end <= *start || uint64_t(*end) > item.bytes.size())
+        klee_error("Invalid input template range bounds");
+      for (int64_t n=*start; n<*end; ++n) {
+        if (item.bytes[n]<item.minimum || item.bytes[n]>item.maximum)
+          klee_error("Reference byte does not satisfy its template domain");
+        item.symbolic[n]=true;
+      }
+      previous=*end;
+    }
+    inputTemplates.emplace(name->str(), std::move(item));
+  }
+  inputTemplateApplications = interpreterHandler->openOutputFile("input-template-applications.jsonl");
+  if (!inputTemplateApplications) klee_error("Cannot record input template application");
+}
+
 void Executor::executeMakeSymbolic(ExecutionState &state, 
                                    const MemoryObject *mo,
                                    const std::string &name) {
+  if (!inputTemplates.empty() && (replayKTest || usingSeeds || replayPath)) {
+    terminateStateOnUserError(state, "Input templates cannot be combined with replay or seeding");
+    return;
+  }
   // Create a new object state for the memory object (instead of a copy).
   if (!replayKTest) {
     // Check the configured symbolic object size limit.
@@ -4696,6 +5266,26 @@ void Executor::executeMakeSymbolic(ExecutionState &state,
     const Array *array = arrayCache.CreateArray(uniqueName, mo->size);
     bindObjectInState(state, mo, false, array);
     state.addSymbolic(mo, array);
+    auto input = inputTemplates.find(name);
+    if (input != inputTemplates.end()) {
+      const auto &item = input->second;
+      if (uniqueName != name || item.bytes.size() != mo->size) {
+        terminateStateOnUserError(state, "Input template name or object size mismatch");
+        return;
+      }
+      UpdateList updates(array, nullptr);
+      for (size_t n=0; n<item.bytes.size(); ++n) {
+        auto byte = ReadExpr::create(updates, ConstantExpr::create(n, Expr::Int32));
+        if (item.symbolic[n]) {
+          if (item.minimum) addConstraint(state, UleExpr::create(ConstantExpr::create(item.minimum, Expr::Int8), byte));
+          if (item.maximum < 255) addConstraint(state, UleExpr::create(byte, ConstantExpr::create(item.maximum, Expr::Int8)));
+        } else addConstraint(state, EqExpr::create(byte, ConstantExpr::create(item.bytes[n], Expr::Int8)));
+      }
+      *inputTemplateApplications << formatv("{0}\n", json::Value(json::Object{
+          {"schema", "klee-input-template-applied:v1"}, {"state", state.getID()},
+          {"object", json::Object(item.definition)}}));
+      inputTemplateApplications->flush();
+    }
     
     auto found = seedMap.find(&state);
     if (found != seedMap.end()) {

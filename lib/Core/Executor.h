@@ -31,12 +31,14 @@
 
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/JSON.h"
 
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -76,6 +78,7 @@ class MemoryObject;
 class ObjectState;
 class ExecutionTree;
 class Searcher;
+class CFGPathPlanner;
 class SeedInfo;
 class SpecialFunctionHandler;
 struct StackFrame;
@@ -106,7 +109,66 @@ public:
   RNG theRNG;
 
 private:
+  struct InputTemplate {
+    std::vector<unsigned char> bytes;
+    std::vector<bool> symbolic;
+    unsigned minimum, maximum;
+    llvm::json::Object definition;
+  };
+  std::map<std::string, InputTemplate> inputTemplates;
+  std::unique_ptr<llvm::raw_fd_ostream> inputTemplateApplications;
+  void loadInputTemplates();
   std::unique_ptr<KModule> kmodule;
+  std::unique_ptr<CFGPathPlanner> cfgPlanner;
+  std::unique_ptr<llvm::raw_fd_ostream> cfgResults;
+  std::unique_ptr<llvm::raw_fd_ostream> cfgActivations;
+  std::unique_ptr<llvm::raw_fd_ostream> cfgSelections;
+  std::unique_ptr<llvm::raw_fd_ostream> cfgEdgeChecks;
+  unsigned cfgQueryCount = 0;
+  unsigned cfgBatchCount = 0;
+  uint64_t cfgEventSequence = 0;
+  unsigned cfgInitialCandidates = 0;
+  std::unique_ptr<llvm::raw_fd_ostream> cfgCandidateStream;
+  std::unique_ptr<llvm::raw_fd_ostream> cfgBatches;
+  std::unique_ptr<llvm::raw_fd_ostream> cfgStateEnds;
+  std::unique_ptr<llvm::raw_fd_ostream> cfgExclusions;
+  time::Point cfgNextMemoryCheck;
+  const char *cfgResourceLimit();
+  void recordCFGBatch(ExecutionState &state, unsigned begin, unsigned end);
+  std::set<unsigned> cfgCoveredInstructions;
+  std::set<std::pair<const llvm::Instruction *, const llvm::BasicBlock *>> cfgCoveredEdges;
+  ExecutionState *cfgSelectedState = nullptr;
+  unsigned cfgIteration = 0;
+  struct CFGContext {
+    ExecutionState *root = nullptr;
+    unsigned next = 0, end = 0, batch = 0;
+    bool completedRoute = false;
+  };
+  std::map<unsigned, CFGContext> cfgContexts;
+  int cfgActiveRoute = -1;
+  unsigned cfgActiveActivation = 0;
+  using CFGQueryKey = std::tuple<unsigned, std::vector<ref<Expr>>, ref<Expr>>;
+  std::map<CFGQueryKey, unsigned> cfgRejectedQueries;
+  std::map<std::pair<const llvm::Instruction *, const llvm::BasicBlock *>, unsigned> cfgCoverageProofs;
+  using CFGPrefix = std::vector<std::pair<const llvm::Instruction *, unsigned>>;
+  struct CFGCheckpoint {
+    std::unique_ptr<ExecutionState> state;
+    unsigned candidate, position;
+  };
+  std::map<std::pair<unsigned, CFGPrefix>, CFGCheckpoint> cfgCheckpoints;
+  void checkpointCFGPrefix(ExecutionState &state);
+  ExecutionState *selectCompleteCFGRoute();
+  bool prepareCFGRouteBatch(unsigned activation);
+
+  ExecutionState *selectCFGState();
+  const llvm::Instruction *cfgEntry = nullptr;
+  unsigned cfgActivationCount = 0;
+  bool activateCFGPaths(ExecutionState &state);
+  bool followCFGPath(ExecutionState &state, KInstruction *instruction);
+  bool finishCFGPath(ExecutionState &state);
+  void recordCFGResult(ExecutionState &state, unsigned candidate,
+                       llvm::StringRef outcome, bool terminal,
+                       StateTerminationType reason = StateTerminationType::Replay);
   InterpreterHandler *interpreterHandler;
   Searcher *searcher;
 
